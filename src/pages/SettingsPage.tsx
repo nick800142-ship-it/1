@@ -77,6 +77,14 @@ export function SettingsPage({ sessionUser, focusTarget }: { sessionUser: User; 
     setAccentPreference,
   } = useUserPreferences();
   const [user, setUser] = useState<User>(sessionUser);
+  // KYC 驗證日期固定為帳號首次登入（建立）日期。
+  const kycVerifiedDate = (() => {
+    const created = new Date(user.created_at);
+    if (Number.isNaN(created.getTime())) return "—";
+    const month = String(created.getMonth() + 1).padStart(2, "0");
+    const day = String(created.getDate()).padStart(2, "0");
+    return `${created.getFullYear()}-${month}-${day}`;
+  })();
   useEffect(() => {
     let active = true;
     void supabase.auth.getUser().then(({ data }) => {
@@ -511,7 +519,7 @@ export function SettingsPage({ sessionUser, focusTarget }: { sessionUser: User; 
             {t("kycPassed")}
           </h2>
           <p className="mt-1 text-sm text-slate-400">
-            {tr("level")} 2 · {tr("verifiedDate")} 2026-07-18
+            {tr("level")} 2 · {tr("verifiedDate")} {kycVerifiedDate}
           </p>
         </div>
         <ChevronRight className="h-5 w-5 text-slate-400" />
@@ -723,7 +731,7 @@ export function SettingsPage({ sessionUser, focusTarget }: { sessionUser: User; 
           <div className="flex flex-col gap-4">
             <Info label={tr("status")} value={t("kycPassed")} />
             <Info label={tr("level")} value={`2 · ${tr("investor")}`} />
-            <Info label={tr("verifiedDate")} value="2026-07-18" />
+            <Info label={tr("verifiedDate")} value={kycVerifiedDate} />
             <Info label={tr("reference")} value="KYC-89204-AU" />
           </div>
         </Modal>
