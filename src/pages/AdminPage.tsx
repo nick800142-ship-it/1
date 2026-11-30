@@ -708,10 +708,13 @@ function UsersModule({
           .order("id")
           .range(rangeFrom, rangeTo),
       ),
+      // The user list only sums subscription and secondary-buy amounts, so skip
+      // the thousands of commission rows and unused columns.
       fetchAllRows((rangeFrom, rangeTo) =>
         supabase
           .from("jc_ledger")
-          .select("*")
+          .select("id,user_id,entry_type,amount,created_at")
+          .in("entry_type", ["private_purchase", "secondary_buy", "p2p_buy"])
           .order("created_at", { ascending: false })
           .order("id")
           .range(rangeFrom, rangeTo),
