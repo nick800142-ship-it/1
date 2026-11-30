@@ -398,116 +398,21 @@ export function PlatformProvider({ children }: { children: ReactNode }) {
   // 「可用 USDT 餘額」極簡模式：不做充值/approve，直接輪詢 Base Sepolia 測試網上
   // 該用戶錢包地址的真實 balanceOf，每 4 秒自動刷新一次。
   const { balance } = useOnChainUsdtBalance(activeWalletAddress);
-  const refresh = useCallback(async () => {
-    const clearUserAssets = () => {
-      setHoldings([]);
-      setTransactions([]);
-      setCommissionTransactions([]);
+  // Placements (price, available shares) refresh on their own fast loop so the
+  // subscribable amount never waits for a user's full ledger to page in.
+  const refreshAssets = useCallback(async () => {
+    const { data: sessionData } = await supabase.auth.getSession();
+    if (!sessionData.session?.user) {
       setAssets([]);
-      setWalletAddress(null);
-    };
-    const { data: authData, error: authError } = await supabase.auth.getUser();
-    if (authError || !authData.user) {
-      clearUserAssets();
-      setLoading(false);
       return;
     }
-    const [
-      placementsResult,
-      ledgerResult,
-      jcLedgerResult,
-      positionsResult,
-      platformConfigResult,
-      walletResult,
-      commissionLogsResult,
-      allPlacementsResult,
-      townTransactionsResult,
-      settlementsResult,
-    ] = await Promise.all([
+    const [placementsResult, platformConfigResult] = await Promise.all([
       supabase.rpc("list_visible_private_placements"),
-      // USDT ledger: deposits, gas, and JC↔USDT vault movements.
-      fetchAllRows((rangeFrom, rangeTo) =>
-        supabase
-          .from("asset_ledger")
-          .select("*")
-          .eq("user_id", authData.user.id)
-          .order("created_at", { ascending: false })
-          .order("id")
-          .range(rangeFrom, rangeTo),
-      ),
-      // JC ledger: subscriptions, secondary trades, commissions, vault.
-      fetchAllRows((rangeFrom, rangeTo) =>
-        supabase
-          .from("jc_ledger")
-          .select("*")
-          .eq("user_id", authData.user.id)
-          .order("created_at", { ascending: false })
-          .order("id")
-          .range(rangeFrom, rangeTo),
-      ),
-      supabase.from("holdings").select("*").eq("user_id", authData.user.id),
       supabase
         .from("platform_config")
         .select("featured_asset_id,jc_price,jc_redeem_price")
         .maybeSingle(),
-      supabase
-        .from("profiles")
-        .select("wallet_address")
-        .eq("id", authData.user.id)
-        .maybeSingle(),
-      // Commission ledger rows carry the underlying asset only on the source
-      // purchase or on the commission_logs row itself. Fetch commission logs so
-      // payouts resolve the real asset name instead of the generic label.
-      supabase
-        .from("commission_logs")
-        .select("id,asset_id,bonus_type")
-        .eq("beneficiary_id", authData.user.id),
-      // Every placement's id+name so any traded asset (including delisted ones)
-      // resolves to its real name in the transaction list.
-      supabase
-        .from("private_placements")
-        .select("id,name,translations,updated_at,is_ae_token")
-        .gte("updated_at", CONTRACT_INFO_VISIBLE_AFTER),
-      supabase.rpc("get_my_rwmt_town_transactions"),
-      supabase
-        .from("onchain_settlements")
-        .select("ref_key,status,tx_hash,error,updated_at")
-        .eq("user_id", authData.user.id)
-        .in("action", ["subscribe", "trade", "redeem", "mint_jc"])
-        .order("updated_at", { ascending: false })
-        .limit(500),
     ]);
-    if (!walletResult.error) {
-      const address = walletResult.data?.wallet_address ?? null;
-      setWalletAddress((previous) => (previous === address ? previous : address));
-    }
-    const userDataFailed =
-      ledgerResult.error || jcLedgerResult.error || positionsResult.error;
-    if (userDataFailed) {
-      clearUserAssets();
-    } else {
-      const activeLanguage = (document.documentElement.lang || "zh-TW") as Lang;
-      const built = buildWalletTransactions({
-        jcLedger: (jcLedgerResult.data ?? []) as WalletLedgerRow[],
-        assetLedger: (ledgerResult.data ?? []) as WalletLedgerRow[],
-        townRows: (townTransactionsResult.data ?? []) as WalletTownRow[],
-        commissionLogs: commissionLogsResult.data ?? [],
-        placements: allPlacementsResult.data ?? [],
-        settlements: settlementsResult.data ?? [],
-        staticAssets: assetDetails,
-        language: activeLanguage,
-        localize: (korean, chinese) => localizedUiText(activeLanguage, korean, chinese),
-      });
-      setTransactions((previous) => keepStable(previous, built.transactions));
-      setCommissionTransactions((previous) => keepStable(previous, built.commissionTransactions));
-      const nextHoldings = (positionsResult.data ?? []).map(
-        (row: { asset_id: string; quantity: number }) => ({
-          assetId: row.asset_id,
-          tokens: Number(row.quantity),
-        }),
-      );
-      setHoldings((previous) => keepStable(previous, nextHoldings));
-    }
     const platformConfig = platformConfigResult.data;
     setFeaturedAssetId((previous) => {
       const next = platformConfig?.featured_asset_id ?? null;
@@ -576,6 +481,15 @@ export function PlatformProvider({ children }: { children: ReactNode }) {
           tokenAddress: null,
         };
       });
+      // Show prices/availability immediately, keeping any token address already
+      // resolved, then fill in factory tokens from chain without blocking.
+      setAssets((previous) => {
+        const knownTokens = new Map(previous.map((asset) => [asset.id, asset.tokenAddress]));
+        return keepStable(
+          previous,
+          nextAssets.map((asset) => ({ ...asset, tokenAddress: knownTokens.get(asset.id) ?? null })),
+        );
+      });
       const verifiedAssets = await Promise.all(
         nextAssets.map(async (asset) => {
           if (asset.isAeToken) return asset;
@@ -591,11 +505,123 @@ export function PlatformProvider({ children }: { children: ReactNode }) {
       );
       setAssets((previous) => keepStable(previous, verifiedAssets));
     }
+  }, []);
+  const refresh = useCallback(async () => {
+    const clearUserAssets = () => {
+      setHoldings([]);
+      setTransactions([]);
+      setCommissionTransactions([]);
+      setWalletAddress(null);
+    };
+    const { data: sessionData } = await supabase.auth.getSession();
+    const sessionUser = sessionData.session?.user;
+    if (!sessionUser) {
+      clearUserAssets();
+      setLoading(false);
+      return;
+    }
+    const authData = { user: sessionUser };
+    const [
+      ledgerResult,
+      jcLedgerResult,
+      positionsResult,
+      walletResult,
+      commissionLogsResult,
+      allPlacementsResult,
+      townTransactionsResult,
+      settlementsResult,
+    ] = await Promise.all([
+      // USDT ledger: deposits, gas, and JC↔USDT vault movements.
+      fetchAllRows((rangeFrom, rangeTo) =>
+        supabase
+          .from("asset_ledger")
+          .select("*")
+          .eq("user_id", authData.user.id)
+          .order("created_at", { ascending: false })
+          .order("id")
+          .range(rangeFrom, rangeTo),
+      ),
+      // JC ledger: subscriptions, secondary trades, commissions, vault.
+      fetchAllRows((rangeFrom, rangeTo) =>
+        supabase
+          .from("jc_ledger")
+          .select("*")
+          .eq("user_id", authData.user.id)
+          .order("created_at", { ascending: false })
+          .order("id")
+          .range(rangeFrom, rangeTo),
+      ),
+      supabase.from("holdings").select("*").eq("user_id", authData.user.id),
+      supabase
+        .from("profiles")
+        .select("wallet_address")
+        .eq("id", authData.user.id)
+        .maybeSingle(),
+      // Commission ledger rows carry the underlying asset only on the source
+      // purchase or on the commission_logs row itself. Fetch commission logs so
+      // payouts resolve the real asset name instead of the generic label.
+      supabase
+        .from("commission_logs")
+        .select("id,asset_id,bonus_type")
+        .eq("beneficiary_id", authData.user.id),
+      // Every placement's id+name so any traded asset (including delisted ones)
+      // resolves to its real name in the transaction list.
+      supabase
+        .from("private_placements")
+        .select("id,name,translations,updated_at,is_ae_token")
+        .gte("updated_at", CONTRACT_INFO_VISIBLE_AFTER),
+      supabase.rpc("get_my_rwmt_town_transactions"),
+      supabase
+        .from("onchain_settlements")
+        .select("ref_key,status,tx_hash,error,updated_at")
+        .eq("user_id", authData.user.id)
+        .in("action", ["subscribe", "trade", "redeem", "mint_jc"])
+        .order("updated_at", { ascending: false })
+        .limit(500),
+    ]);
+    if (!walletResult.error) {
+      const address = walletResult.data?.wallet_address ?? null;
+      setWalletAddress((previous) => (previous === address ? previous : address));
+    }
+    const userDataFailed =
+      ledgerResult.error || jcLedgerResult.error || positionsResult.error;
+    if (userDataFailed) {
+      clearUserAssets();
+    } else {
+      const activeLanguage = (document.documentElement.lang || "zh-TW") as Lang;
+      const built = buildWalletTransactions({
+        jcLedger: (jcLedgerResult.data ?? []) as WalletLedgerRow[],
+        assetLedger: (ledgerResult.data ?? []) as WalletLedgerRow[],
+        townRows: (townTransactionsResult.data ?? []) as WalletTownRow[],
+        commissionLogs: commissionLogsResult.data ?? [],
+        placements: allPlacementsResult.data ?? [],
+        settlements: settlementsResult.data ?? [],
+        staticAssets: assetDetails,
+        language: activeLanguage,
+        localize: (korean, chinese) => localizedUiText(activeLanguage, korean, chinese),
+      });
+      setTransactions((previous) => keepStable(previous, built.transactions));
+      setCommissionTransactions((previous) => keepStable(previous, built.commissionTransactions));
+      const nextHoldings = (positionsResult.data ?? []).map(
+        (row: { asset_id: string; quantity: number }) => ({
+          assetId: row.asset_id,
+          tokens: Number(row.quantity),
+        }),
+      );
+      setHoldings((previous) => keepStable(previous, nextHoldings));
+    }
     setLoading(false);
   }, []);
-  useVisiblePolling(refresh, 1_000, true);
+  const refreshAll = useCallback(async () => {
+    await Promise.all([refreshAssets(), refresh()]);
+  }, [refreshAssets, refresh]);
+  useVisiblePolling(refreshAssets, 1_000, true);
+  useVisiblePolling(refresh, 3_000, true);
   useEffect(() => {
-    const syncAssets = () => void refresh();
+    const syncAssets = () => {
+      void refreshAssets();
+      void refresh();
+    };
     window.addEventListener("platform-assets-updated", syncAssets);
     window.addEventListener("platform-language-updated", syncAssets);
     const channel = supabase
@@ -610,6 +636,7 @@ export function PlatformProvider({ children }: { children: ReactNode }) {
       setHoldings([]);
       setTransactions([]);
       setCommissionTransactions([]);
+      void refreshAssets();
       void refresh();
       // 全站層級的自動補發：只要有人登入（首次進站或 token 刷新），就補跑一次
       // 「站內已扣款但鏈上還沒真的收到幣」的檢查，不需要使用者特地打開錢包頁
@@ -628,7 +655,7 @@ export function PlatformProvider({ children }: { children: ReactNode }) {
       authListener.subscription.unsubscribe();
       void supabase.removeChannel(channel);
     };
-  }, [refresh]);
+  }, [refresh, refreshAssets]);
   const trade = async (
     assetId: string,
     type: "buy" | "sell" | "private_buy",
@@ -707,7 +734,7 @@ export function PlatformProvider({ children }: { children: ReactNode }) {
   };
     }
 
-    await refresh();
+    await refreshAll();
     if (targetAsset?.isAeToken && targetAsset.aeTokenKind === "bonus") {
       try {
         await callRelayer("bonus-sold-out-notification", { placementId: assetId });
@@ -757,7 +784,7 @@ export function PlatformProvider({ children }: { children: ReactNode }) {
         aePrice: getAePrice(assets),
         loading,
         trade,
-        refresh,
+        refresh: refreshAll,
       }}
     >
       {children}

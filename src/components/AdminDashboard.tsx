@@ -104,10 +104,14 @@ export function AdminDashboard({
           .order("id")
           .range(rangeFrom, rangeTo),
       ),
-      fetchAllRows((rangeFrom, rangeTo) =>
+      // Only subscription rows feed these figures; pulling just them (and only the
+      // gross field instead of full metadata) keeps the dashboard fast as the
+      // ledger grows with commission rows.
+      fetchAllRows<Omit<Ledger, "metadata"> & { gross: string | number | null }>((rangeFrom, rangeTo) =>
         supabase
           .from("jc_ledger")
-          .select("id,user_id,entry_type,amount,asset_id,metadata,created_at")
+          .select("id,user_id,entry_type,amount,asset_id,created_at,gross:metadata->>gross")
+          .eq("entry_type", "private_purchase")
           .order("created_at", { ascending: false })
           .order("id")
           .range(rangeFrom, rangeTo),
@@ -140,7 +144,11 @@ export function AdminDashboard({
     const firstError = profilesResult.error ?? ledgerResult.error;
     setErrorMessage(firstError ? "無法載入系統監控資料，請稍後再試。" : "");
     setProfiles((previous) => keepStable(previous, (profilesResult.data ?? []) as Profile[]));
-    setLedger((previous) => keepStable(previous, (ledgerResult.data ?? []) as Ledger[]));
+    const ledgerRows: Ledger[] = (ledgerResult.data ?? []).map(({ gross, ...row }) => ({
+      ...row,
+      metadata: gross == null ? null : { gross },
+    }));
+    setLedger((previous) => keepStable(previous, ledgerRows));
     if (!feesResult.error) {
       setFees((previous) => keepStable(previous, (feesResult.data ?? []) as Fee[]));
     }
@@ -165,7 +173,7 @@ export function AdminDashboard({
     setLoading(false);
   }, []);
 
-  useVisiblePolling(load, 5_000, true);
+  useVisiblePolling(load, 15_000, true);
 
   const dateError = Boolean(from && to && from > to);
   const filteredLedger = useMemo(() => {
