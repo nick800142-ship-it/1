@@ -553,7 +553,14 @@ export function AdminPage({ onExit }: { onExit: () => void }) {
   );
 }
 
-function useAdminData() {
+type AdminDataNeed = "profiles" | "ledger" | "jcLedger" | "commissions" | "audits";
+const SKIPPED_ROWS = Promise.resolve({ data: [] as never[], error: null });
+
+// Placements are always loaded. Heavy tables are only fetched for modules that
+// list them in `needs`, so pages that just manage placements open instantly.
+function useAdminData(needs: AdminDataNeed[] = []) {
+  const needsKey = [...needs].sort().join(",");
+  const wants = (need: AdminDataNeed) => needsKey.split(",").includes(need);
   const [profiles, setProfiles] = useState<Profile[]>([]);
   const [ledger, setLedger] = useState<Ledger[]>([]);
   // 2026-09-12 導入 JC 幣後，本金/認購/金庫買幣等記帳都改寫進 jc_ledger，
@@ -568,47 +575,57 @@ function useAdminData() {
   const [loading, setLoading] = useState(true);
   const refresh = async () => {
     const [p, l, jl, pp, c, a] = await Promise.all([
-      fetchAllRows((rangeFrom, rangeTo) =>
-        supabase
-          .from("profiles")
-          .select("*")
-          .order("created_at", { ascending: false })
-          .order("id")
-          .range(rangeFrom, rangeTo),
-      ),
-      fetchAllRows((rangeFrom, rangeTo) =>
-        supabase
-          .from("asset_ledger")
-          .select("*")
-          .order("created_at", { ascending: false })
-          .order("id")
-          .range(rangeFrom, rangeTo),
-      ),
-      fetchAllRows((rangeFrom, rangeTo) =>
-        supabase
-          .from("jc_ledger")
-          .select("*")
-          .order("created_at", { ascending: false })
-          .order("id")
-          .range(rangeFrom, rangeTo),
-      ),
+      wants("profiles")
+        ? fetchAllRows((rangeFrom, rangeTo) =>
+            supabase
+              .from("profiles")
+              .select("*")
+              .order("created_at", { ascending: false })
+              .order("id")
+              .range(rangeFrom, rangeTo),
+          )
+        : SKIPPED_ROWS,
+      wants("ledger")
+        ? fetchAllRows((rangeFrom, rangeTo) =>
+            supabase
+              .from("asset_ledger")
+              .select("*")
+              .order("created_at", { ascending: false })
+              .order("id")
+              .range(rangeFrom, rangeTo),
+          )
+        : SKIPPED_ROWS,
+      wants("jcLedger")
+        ? fetchAllRows((rangeFrom, rangeTo) =>
+            supabase
+              .from("jc_ledger")
+              .select("*")
+              .order("created_at", { ascending: false })
+              .order("id")
+              .range(rangeFrom, rangeTo),
+          )
+        : SKIPPED_ROWS,
       supabase.rpc("admin_list_private_placements"),
-      fetchAllRows((rangeFrom, rangeTo) =>
-        supabase
-          .from("commission_logs")
-          .select("*")
-          .order("created_at", { ascending: false })
-          .order("id")
-          .range(rangeFrom, rangeTo),
-      ),
-      fetchAllRows((rangeFrom, rangeTo) =>
-        supabase
-          .from("admin_audit_logs")
-          .select("*")
-          .order("created_at", { ascending: false })
-          .order("id")
-          .range(rangeFrom, rangeTo),
-      ),
+      wants("commissions")
+        ? fetchAllRows((rangeFrom, rangeTo) =>
+            supabase
+              .from("commission_logs")
+              .select("*")
+              .order("created_at", { ascending: false })
+              .order("id")
+              .range(rangeFrom, rangeTo),
+          )
+        : SKIPPED_ROWS,
+      wants("audits")
+        ? fetchAllRows((rangeFrom, rangeTo) =>
+            supabase
+              .from("admin_audit_logs")
+              .select("*")
+              .order("created_at", { ascending: false })
+              .order("id")
+              .range(rangeFrom, rangeTo),
+          )
+        : SKIPPED_ROWS,
     ]);
     const hasCoreDataError = p.error || l.error || jl.error || pp.error || a.error;
     setDataLoadError(
@@ -636,7 +653,7 @@ function useAdminData() {
     setAudits((previous) => keepStable(previous, (a.data ?? []) as Audit[]));
     setLoading(false);
   };
- useVisiblePolling(refresh, 1_000, true);
+  useVisiblePolling(refresh, needsKey ? 10_000 : 2_000, true);
   return {
     profiles,
     ledger,
@@ -730,7 +747,7 @@ function UsersModule({
     if (!firstError) setLoadError("");
     setLoading(false);
   }, []);
- useVisiblePolling(refresh, 1_000, true);
+  useVisiblePolling(refresh, 10_000, true);
   // USDT 是真實鏈上資產（Base Sepolia 測試網），後台一律直接讀鏈上 balanceOf，
   // 不再用內部沙盒帳本（asset_ledger）加總，避免顯示與真實資產脫節。
   const walletAddresses = useMemo(
@@ -3464,7 +3481,7 @@ function PrivateModule() {
 }
 
 function AeTokenModule() {
-  const { placements, jcLedger, refresh } = useAdminData();
+  const { placements, jcLedger, refresh } = useAdminData(["jcLedger"]);
   const [aeSettingsMode, setAeSettingsMode] = useState<"daily" | "bonus">("daily");
   const [dailyNotice, setDailyNotice] = useState("");
   const [dailySaving, setDailySaving] = useState(false);
@@ -4282,7 +4299,11 @@ function AgencyModule({
 }: {
   onOpenDetail: (userId: string) => void;
 }) {
-  const { profiles, jcLedger, commissions, commissionLoadError, placements } = useAdminData();
+  const { profiles, jcLedger, commissions, commissionLoadError, placements } = useAdminData([
+    "profiles",
+    "jcLedger",
+    "commissions",
+  ]);
   const aeAssetIds = new Set(
     placements.filter((placement) => placement.is_ae_token).map((placement) => placement.id),
   );
@@ -4692,7 +4713,7 @@ function ReportsModule() {
     commissions,
     commissionLoadError,
     dataLoadError,
-  } = useAdminData();
+  } = useAdminData(["profiles", "ledger", "jcLedger", "commissions", "audits"]);
   const [treasury, setTreasury] = useState<PlatformFee[]>([]);
   const [treasuryLoadError, setTreasuryLoadError] = useState("");
   const refreshTreasury = useCallback(async () => {
