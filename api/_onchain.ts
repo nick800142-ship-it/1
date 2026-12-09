@@ -38,6 +38,8 @@ import {
   parseAbiItem,
   parseEther,
   parseUnits,
+  TransactionNotFoundError,
+  TransactionReceiptNotFoundError,
   type Address,
   type ChainFees,
   type Hex,
@@ -52,9 +54,10 @@ import { withAdminNonceLock } from "./_relayerLock";
 import {
   classifyRpcBroadcastError,
   decideBroadcastPersistence,
-  isUnrecoverableBroadcastRejection,
   quoteFees,
   resolveAdminTransactionStatus,
+  retryAdminBroadcast,
+  selectAdminNonce,
   type AdminTransactionStatus,
   type FeeQuote,
   type RpcBroadcastOutcome,
@@ -273,7 +276,7 @@ function assertTestnetOnly(label: string) {
 // （eth_maxPriorityFeePerGas ≈ 0.001 gwei）遠低於實際被打包的小費，照用會被定序器拒收
 // （transaction underpriced）或長期排隊，之後同 nonce 重送又撞成 replacement underpriced。
 // 這裡改依 feeHistory 實際小費加餘裕報價（quoteFees），並預留 2 倍 baseFee 的漲幅空間；
-// relayerFeeBoost 由 sendAdminTx 在「同 nonce 取代／拒收後加價重送」時暫時調高。
+// relayerFeeBoost 僅在各節點明確拒收且 nonce 已前進時調高；不以同 nonce 取代其他交易。
 let relayerFeeBoost = 1;
 
 async function fetchRelayerFeeQuote(boost = 1): Promise<FeeQuote | null> {
@@ -737,12 +740,13 @@ const broadcastClients = NETWORK_RPC_URLS.map((url) =>
 );
 
 function rpcErrorText(error: unknown): string {
-  if (!(error instanceof Error)) return String(error);
+  const redact = (value: unknown) => String(value).replace(/0x[0-9a-fA-F]{160,}/g, "[已隱藏簽名交易]");
+  if (!(error instanceof Error)) return redact(error);
   const detail = error as Error & { details?: unknown; shortMessage?: unknown; cause?: unknown };
   const causeMessage = detail.cause instanceof Error ? detail.cause.message : detail.cause;
   return [detail.message, detail.shortMessage, detail.details, causeMessage]
     .filter((part) => part != null && String(part).trim())
-    .map(String)
+    .map(redact)
     .join(" | ");
 }
 
@@ -767,16 +771,26 @@ function findBroadcastError(error: unknown): AdminBroadcastError | null {
   return null;
 }
 
-async function transactionKnownByAnyRpc(hash: `0x${string}`): Promise<boolean> {
-  const found = await Promise.all(
+async function transactionKnownByAnyRpc(hash: `0x${string}`): Promise<"known" | "not-found" | "unknown"> {
+  const observations = await Promise.all(
     nonceClients.map(async (client) => {
-      const receipt = await client.getTransactionReceipt({ hash }).catch(() => null);
-      if (receipt) return true;
-      const transaction = await client.getTransaction({ hash }).catch(() => null);
-      return Boolean(transaction);
+      let receiptMissing = false;
+      try {
+        if (await client.getTransactionReceipt({ hash })) return "known" as const;
+      } catch (error) {
+        receiptMissing = error instanceof TransactionReceiptNotFoundError;
+      }
+      let transactionMissing = false;
+      try {
+        if (await client.getTransaction({ hash })) return "known" as const;
+      } catch (error) {
+        transactionMissing = error instanceof TransactionNotFoundError;
+      }
+      return receiptMissing && transactionMissing ? "not-found" as const : "unknown" as const;
     }),
   );
-  return found.some(Boolean);
+  if (observations.includes("known")) return "known";
+  return observations.every((observation) => observation === "not-found") ? "not-found" : "unknown";
 }
 
 async function broadcastSignedTransaction(params: unknown): Promise<`0x${string}`> {
@@ -808,13 +822,14 @@ async function broadcastSignedTransaction(params: unknown): Promise<`0x${string}
 
   const details = attempts.map((attempt) => attempt.message).filter(Boolean).join("; ");
   if (decision === "verify") {
-    // 「replacement transaction underpriced／nonce too low」代表節點裡是另一筆交易佔住這個 nonce，
-    // 這筆簽名交易並沒有進 mempool。先前把這種 hash 直接保留，結果結算卡在一個任何節點都查不到的
-    // 幽靈 hash 上、永遠不重送。只有節點真的認得這個 hash 才保留，否則視為未送出。
+    // 衝突可能是別筆交易佔用 nonce；若查詢 RPC 故障，不能把查詢失敗當成交易不存在。
+    let lookup: "known" | "not-found" | "unknown" = "unknown";
     for (let probe = 0; probe < 3; probe += 1) {
       await sleep(1_500);
-      if (await transactionKnownByAnyRpc(expectedHash)) return expectedHash;
+      lookup = await transactionKnownByAnyRpc(expectedHash);
+      if (lookup === "known") return expectedHash;
     }
+    if (lookup === "unknown") return expectedHash;
     throw new AdminBroadcastError(
       "conflict",
       `ADMIN 交易與同 nonce 的在途交易衝突，且各 RPC 均未記錄此交易（視為未送出）：${details}`,
@@ -1165,56 +1180,30 @@ export type OnAdminTransactionSubmitted = (hash: `0x${string}`) => Promise<void>
 async function nextAdminNonce(floor = 0): Promise<number> {
   const address = relayerAddress();
   const counts = await Promise.all(
-    nonceClients.map((client) =>
+    nonceClients.flatMap((client) => [
       client.getTransactionCount({ address, blockTag: "pending" }).catch(() => null),
-    ),
+      client.getTransactionCount({ address, blockTag: "latest" }).catch(() => null),
+    ]),
   );
-  const known = counts.filter((count): count is number => typeof count === "number");
-  if (!known.length) {
-    return Math.max(floor, await publicClient().getTransactionCount({ address, blockTag: "pending" }));
-  }
-  return Math.max(floor, ...known);
+  return selectAdminNonce(counts, floor);
 }
 
 const MAX_ADMIN_BROADCAST_ATTEMPTS = 3;
 
 async function sendAdminTx(build: (nonce: number) => Promise<`0x${string}`>): Promise<`0x${string}`> {
-  return withAdminNonceLock(async () => {
-    let nonce = await nextAdminNonce();
-    let boost = 1;
-    for (let attempt = 0; ; attempt += 1) {
+  return withAdminNonceLock(() => retryAdminBroadcast({
+    nextNonce: nextAdminNonce,
+    maxAttempts: MAX_ADMIN_BROADCAST_ATTEMPTS,
+    classify: findBroadcastError,
+    build: async (nonce, boost) => {
       relayerFeeBoost = boost;
       try {
-        // 廣播層只在至少一個節點收下（或回應不明）時回傳 hash；否則丟 AdminBroadcastError。
         return await build(nonce);
-      } catch (error) {
-        const broadcastError = findBroadcastError(error);
-        if (!broadcastError || attempt >= MAX_ADMIN_BROADCAST_ATTEMPTS - 1) throw error;
-        const { outcome, message } = broadcastError;
-        if (outcome === "rejected" && isUnrecoverableBroadcastRejection(message)) throw error;
-        if (outcome === "conflict") {
-          // 同 nonce 被另一筆交易佔住：等它有機會上鏈，再看 nonce 是否已被消耗。
-          // 已消耗＝那筆交易不是這次簽的內容（各節點都不認得本 hash），但絕不能在這裡換 nonce 重做
-          // 資產動作——交回上層，下一輪會先用鏈上事件核對該步驟是否已完成再決定重送。
-          await sleep(4_000);
-          const latest = await publicClient().getTransactionCount({ address: relayerAddress(), blockTag: "latest" });
-          if (latest > nonce) {
-            throw new Error(
-              `ADMIN nonce ${nonce} 已被另一筆已上鏈交易使用，本筆動作未送出；系統下一輪會先核對鏈上結果再決定是否重送。${message}`,
-            );
-          }
-          // 未消耗＝佔住 nonce 的是一筆卡住的在途交易（多半是先前小費過低的 ADMIN 交易）：
-          // 以同一 nonce 加價重簽取代它，兩者最多只有一筆會上鏈。
-        } else {
-          // 所有節點明確拒收（例如小費低於定序器門檻）：交易不在任何 mempool，重新取 nonce 加價重送。
-          nonce = await nextAdminNonce(nonce);
-        }
-        boost = Math.min(boost * 1.6, 6);
       } finally {
         relayerFeeBoost = 1;
       }
-    }
-  });
+    },
+  }));
 }
 
 /**

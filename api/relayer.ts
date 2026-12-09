@@ -13,6 +13,7 @@
 //  4. wire-contracts 僅限管理員（profiles.agency_role）。
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { withEscrowMatchLock, withSettlementRecoveryLock } from "./_relayerLock.js";
+import { classifySettlementSweepOutcome } from "./_settlementSweepOutcome.js";
 import {
   indexReservationsByRequestKey,
   isReservationBackedLedgerRow,
@@ -1302,9 +1303,7 @@ async function runSettlementStep(
       }
     }
     if (state === "unknown") {
-      // 各節點都不認得這個 hash：多半是先前廣播被拒（同 nonce 衝突、小費過低）卻保留了 hash，
-      // 交易從未進入 mempool。再觀察一小段時間，仍查無交易才視為從未送出；重送前先以鏈上
-      // 事件核對該步驟是否其實已完成，避免重複轉帳。
+      // 查無 hash 也可能是 RPC 延遲或故障，不足以證明交易沒有送出；先觀察並核對鏈上事件。
       state = await waitForAdminTransactionToAppear(savedHash);
       if (state === "confirmed") return savedHash;
       if (state === "pending") {
@@ -1322,8 +1321,8 @@ async function runSettlementStep(
           return recovered;
         }
       }
-      if (state === "unknown" && !recover) {
-        throw new Error(`鏈上交易 ${savedHash} 各 RPC 均查無紀錄，且此步驟無法以鏈上事件核對，系統保留交易待人工確認`);
+      if (state === "unknown") {
+        throw new Error(`鏈上交易 ${savedHash} 的狀態尚無法確認；系統保留原交易，不會重送以避免重複收款或發放，請管理員確認鏈上狀態`);
       }
     }
     await mergeSettlementPayload(admin, settlementId, { [key]: null, [`${key}Dropped`]: savedHash });
@@ -1771,7 +1770,8 @@ async function settleReservedSubscribeCore(
       quantityUnit: isAe ? "AE" : "份",
       jcAmount: gross,
       txHash: failureTxHash,
-      remedy: "此筆認購仍保留 JC 預留與原訂單，系統會依已保存的交易雜湊自動重試並補發原標的；請勿重複認購。僅在確認永久無法交割後，才由管理員取消並退款。",
+      txHashLabel: assetTx || persistedAssetTx ? "標的發放交易雜湊" : jcVaultTx || persistedVaultTx ? "JC 收款交易雜湊" : "JC 代收交易雜湊",
+      remedy: "此筆認購仍保留預留與原訂單。系統會先核對已保存的交易與鏈上結果，再決定是否重試；狀態不明時需管理員確認。請勿重複認購。",
     });
     return json(response, 202, {
       status: "pending",
@@ -5322,7 +5322,7 @@ async function retrySettlementByAction(
 export async function sweepStuckSettlements(
   admin: SupabaseClient,
   limit?: number,
-): Promise<{ attempted: number; fixed: number; stillFailing: { ledgerRowId: string; action: AttentionAction; error: string }[] }> {
+): Promise<{ attempted: number; fixed: number; pending: number; stillFailing: { ledgerRowId: string; action: AttentionAction; error: string }[] }> {
   const allItems = await findAttentionCandidates(admin);
   // limit 用於「機會式」掃描：每次只處理一小批，避免拖慢觸發它的使用者請求或
   // 撞到 serverless 逾時；每日 cron 呼叫時不帶 limit，一次掃完全部。
@@ -5331,6 +5331,7 @@ export async function sweepStuckSettlements(
   const unexpectedFailures: string[] = [];
   let attempted = 0;
   let fixed = 0;
+  let pending = 0;
   for (const item of items) {
     if (item.status === "stale_pending") {
       const ageMs = Date.now() - new Date(item.updatedAt ?? item.createdAt).getTime();
@@ -5343,8 +5344,11 @@ export async function sweepStuckSettlements(
     try {
       await retrySettlementByAction(admin, response, item.action, item.ledgerRowId);
       const { status, body } = read();
-      if (status >= 200 && status < 300) {
+      const outcome = classifySettlementSweepOutcome(status, body);
+      if (outcome === "confirmed") {
         fixed += 1;
+      } else if (outcome === "pending") {
+        pending += 1;
       } else {
         const errorValue = body && typeof body === "object" && "error" in body
           ? (body as { error?: unknown }).error
@@ -5364,7 +5368,7 @@ export async function sweepStuckSettlements(
       attempted,
     });
   }
-  return { attempted, fixed, stillFailing };
+  return { attempted, fixed, pending, stillFailing };
 }
 
 const SUBSCRIBE_CHAIN_STEP_KEYS = ["jcToVaultTx", "jcPullTx", "assetTransferTx"] as const;

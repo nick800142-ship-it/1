@@ -10,13 +10,9 @@
 // 使用者端就會看到「relayer mint-jc 失敗」，而且是間歇性、難以重現的失敗。
 //
 // 修法：用 Postgres 的 session 級 advisory lock 把「取得 nonce → 送出交易」這段
-// 關鍵區間，在所有 serverless 執行環境之間強制序列化。之所以選 Postgres 而不是
-// process 記憶體內的鎖，正是因為 Postgres 是這個系統裡唯一在多個 serverless
-// 執行環境之間真正共享狀態的地方。拿到鎖之後只需要取 nonce、送出交易（不用等
-// 上鏈確認），一送出就馬上釋放鎖——因為當一筆交易「送出」（進入 mempool）之後，
-// blockTag "pending" 的下一次查詢就會正確反映遞增後的 nonce，不需要等它被
-// 挖入區塊才能讓下一筆交易排上正確的 nonce。這讓交易仍可以並行等待收據確認，
-// 只有「決定 nonce＋送出」這一小段真正需要序列化。
+// 關鍵區間，在所有 serverless 執行環境之間強制序列化。鎖只涵蓋取得 nonce 與送出交易；
+// 交易收據可在鎖外等待。公開 RPC 的 pending 和 latest 都可能落後，因此取各節點最大值
+// 只能減少衝突，不能保證完全消除；發生衝突時不可取代另一筆交易。
 //
 // 2026-09-19：架構簡化為單一 ADMIN_PRIVATE_KEY 熱錢包（取代先前的
 // relayer(owner) + delegate 雙錢包分工），因此只需要一個 lock key。
