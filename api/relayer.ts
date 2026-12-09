@@ -13,6 +13,7 @@
 //  4. wire-contracts 僅限管理員（profiles.agency_role）。
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { withEscrowMatchLock, withSettlementRecoveryLock } from "./_relayerLock.js";
+import { classifySettlementSweepOutcome } from "./_settlementSweepOutcome.js";
 import {
   indexReservationsByRequestKey,
   isReservationBackedLedgerRow,
@@ -5322,7 +5323,7 @@ async function retrySettlementByAction(
 export async function sweepStuckSettlements(
   admin: SupabaseClient,
   limit?: number,
-): Promise<{ attempted: number; fixed: number; stillFailing: { ledgerRowId: string; action: AttentionAction; error: string }[] }> {
+): Promise<{ attempted: number; fixed: number; pending: number; stillFailing: { ledgerRowId: string; action: AttentionAction; error: string }[] }> {
   const allItems = await findAttentionCandidates(admin);
   // limit 用於「機會式」掃描：每次只處理一小批，避免拖慢觸發它的使用者請求或
   // 撞到 serverless 逾時；每日 cron 呼叫時不帶 limit，一次掃完全部。
@@ -5331,6 +5332,7 @@ export async function sweepStuckSettlements(
   const unexpectedFailures: string[] = [];
   let attempted = 0;
   let fixed = 0;
+  let pending = 0;
   for (const item of items) {
     if (item.status === "stale_pending") {
       const ageMs = Date.now() - new Date(item.updatedAt ?? item.createdAt).getTime();
@@ -5343,8 +5345,11 @@ export async function sweepStuckSettlements(
     try {
       await retrySettlementByAction(admin, response, item.action, item.ledgerRowId);
       const { status, body } = read();
-      if (status >= 200 && status < 300) {
+      const outcome = classifySettlementSweepOutcome(status, body);
+      if (outcome === "confirmed") {
         fixed += 1;
+      } else if (outcome === "pending") {
+        pending += 1;
       } else {
         const errorValue = body && typeof body === "object" && "error" in body
           ? (body as { error?: unknown }).error
@@ -5364,7 +5369,7 @@ export async function sweepStuckSettlements(
       attempted,
     });
   }
-  return { attempted, fixed, stillFailing };
+  return { attempted, fixed, pending, stillFailing };
 }
 
 const SUBSCRIBE_CHAIN_STEP_KEYS = ["jcToVaultTx", "jcPullTx", "assetTransferTx"] as const;
