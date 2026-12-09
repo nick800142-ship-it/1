@@ -128,6 +128,7 @@ export type SettlementFailureInput = {
   jcAmount?: number | null;
   usdtAmount?: number | null;
   txHash?: string | null;
+  txHashLabel?: string;
   remedy?: string;
 };
 
@@ -155,7 +156,7 @@ export async function alertSettlementFailure(admin: SupabaseClient, input: Settl
     if (input.usdtAmount != null && Number.isFinite(input.usdtAmount)) lines.push(`USDT：${formatAmount(input.usdtAmount)} USDT`);
     lines.push(`錯誤原因：${error}`);
     lines.push(`結算編號：${input.refKey}`);
-    if (input.txHash) lines.push(`交易雜湊：${input.txHash}`);
+    if (input.txHash) lines.push(`${input.txHashLabel ?? "交易雜湊"}：${input.txHash}`);
     lines.push(`時間：${taipeiTime()}`);
     lines.push(`處理方式：${input.remedy ?? "後台「鏈上結算與贖回審核」可一鍵補發；系統也會自動重試"}`);
 

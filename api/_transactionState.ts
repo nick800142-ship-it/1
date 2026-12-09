@@ -18,11 +18,42 @@ export function classifyRpcBroadcastError(message: string): RpcBroadcastOutcome 
   if (/replacement transaction underpriced|nonce too low|nonce has already been used|already used/i.test(message)) {
     return "conflict";
   }
-  if (/timeout|timed out|fetch failed|connection reset|econn|etimedout|temporarily unavailable|\b50[234]\b|aborted/i.test(message)) {
-    return "ambiguous";
+  if (/transaction underpriced|insufficient funds|intrinsic gas too low|exceeds block gas limit|invalid sender|invalid chain id|chainid mismatch|oversized data|max initcode size/i.test(message)) {
+    return "rejected";
   }
-  // 含「transaction underpriced」（小費低於定序器門檻）與餘額不足等：節點明確拒收，交易不在 mempool。
-  return "rejected";
+  // Unrecognized responses (including rate limits and server errors) do not prove the transaction was rejected.
+  return "ambiguous";
+}
+
+export function selectAdminNonce(counts: readonly (number | null)[], floor = 0): number {
+  const valid = counts.filter((count): count is number => typeof count === "number" && Number.isSafeInteger(count) && count >= 0);
+  if (!valid.length) throw new Error("無法確認 ADMIN 錢包 nonce，已暫停送出以避免交易衝突");
+  return Math.max(floor, ...valid);
+}
+
+export async function retryAdminBroadcast<T>(options: {
+  nextNonce: (floor: number) => Promise<number>;
+  build: (nonce: number, boost: number) => Promise<T>;
+  classify: (error: unknown) => { outcome: "conflict" | "rejected"; message: string } | null;
+  maxAttempts: number;
+}): Promise<T> {
+  let nonce = await options.nextNonce(0);
+  let boost = 1;
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      return await options.build(nonce, boost);
+    } catch (error) {
+      const decision = options.classify(error);
+      if (!decision || decision.outcome === "conflict" || attempt >= options.maxAttempts - 1 || isUnrecoverableBroadcastRejection(decision.message)) {
+        throw error;
+      }
+      const nextNonce = await options.nextNonce(nonce);
+      // A fee bump at the same nonce could replace an unrelated transaction that RPCs have not indexed yet.
+      if (nextNonce <= nonce) throw error;
+      nonce = nextNonce;
+      boost = Math.min(boost * 1.6, 6);
+    }
+  }
 }
 
 export function decideBroadcastPersistence(outcomes: readonly RpcBroadcastOutcome[]): BroadcastDecision {

@@ -1303,9 +1303,7 @@ async function runSettlementStep(
       }
     }
     if (state === "unknown") {
-      // 各節點都不認得這個 hash：多半是先前廣播被拒（同 nonce 衝突、小費過低）卻保留了 hash，
-      // 交易從未進入 mempool。再觀察一小段時間，仍查無交易才視為從未送出；重送前先以鏈上
-      // 事件核對該步驟是否其實已完成，避免重複轉帳。
+      // 查無 hash 也可能是 RPC 延遲或故障，不足以證明交易沒有送出；先觀察並核對鏈上事件。
       state = await waitForAdminTransactionToAppear(savedHash);
       if (state === "confirmed") return savedHash;
       if (state === "pending") {
@@ -1323,8 +1321,8 @@ async function runSettlementStep(
           return recovered;
         }
       }
-      if (state === "unknown" && !recover) {
-        throw new Error(`鏈上交易 ${savedHash} 各 RPC 均查無紀錄，且此步驟無法以鏈上事件核對，系統保留交易待人工確認`);
+      if (state === "unknown") {
+        throw new Error(`鏈上交易 ${savedHash} 的狀態尚無法確認；系統保留原交易，不會重送以避免重複收款或發放，請管理員確認鏈上狀態`);
       }
     }
     await mergeSettlementPayload(admin, settlementId, { [key]: null, [`${key}Dropped`]: savedHash });
@@ -1772,7 +1770,8 @@ async function settleReservedSubscribeCore(
       quantityUnit: isAe ? "AE" : "份",
       jcAmount: gross,
       txHash: failureTxHash,
-      remedy: "此筆認購仍保留 JC 預留與原訂單，系統會依已保存的交易雜湊自動重試並補發原標的；請勿重複認購。僅在確認永久無法交割後，才由管理員取消並退款。",
+      txHashLabel: assetTx || persistedAssetTx ? "標的發放交易雜湊" : jcVaultTx || persistedVaultTx ? "JC 收款交易雜湊" : "JC 代收交易雜湊",
+      remedy: "此筆認購仍保留預留與原訂單。系統會先核對已保存的交易與鏈上結果，再決定是否重試；狀態不明時需管理員確認。請勿重複認購。",
     });
     return json(response, 202, {
       status: "pending",
